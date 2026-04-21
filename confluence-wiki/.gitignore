@@ -1,0 +1,15 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# Compiled wiki output — tracked separately if/when needed
+wiki/
+
+# Editor
+.idea/
+.vscode/

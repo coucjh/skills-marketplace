@@ -1,0 +1,23 @@
+wiki:
+  output_dir: ./wiki
+  auto_commit: true
+  commit_message_prefix: "wiki: "
+
+llm:
+  model: claude-sonnet-4-6
+  max_concurrent_calls: 5
+  max_tokens_per_call: 4096
+
+pipeline:
+  max_entities_per_source_page: 5
+  max_wiki_pages_per_ingest: 10
+  skip_labels: [draft, template, archived]
+  conflict_strategy: keep_both
+
+sources:
+  confluence:
+    url: ${CONFLUENCE_URL}
+    email: ${CONFLUENCE_EMAIL}
+    api_token: ${CONFLUENCE_API_TOKEN}
+    spaces:
+      - HB
