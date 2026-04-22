@@ -10,6 +10,9 @@ dist/
 # Compiled wiki output — tracked separately if/when needed
 wiki/
 
+# Internal integration drop — do not push (source: colleague, bank-internal)
+markdown_skills_no_data/
+
 # Editor
 .idea/
 .vscode/

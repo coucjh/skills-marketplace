@@ -33,6 +33,17 @@ class ConfluenceConfig:
     email: str
     api_token: str
     spaces: list[str]
+    enabled: bool = True
+
+
+@dataclass
+class ConfluenceServerConfig:
+    url: str
+    bearer_token: str
+    root_page_ids: list[str]
+    ssl_verify: bool | str = True
+    max_depth: int | None = None
+    enabled: bool = False
 
 
 @dataclass
@@ -62,7 +73,28 @@ class Config:
     wiki: WikiConfig
     llm: LLMConfig
     pipeline: PipelineConfig
-    confluence: ConfluenceConfig
+    confluence: ConfluenceConfig | None = None
+    confluence_server: ConfluenceServerConfig | None = None
+
+    def active_source(self) -> str:
+        """Return the key of the enabled source. Errors if ambiguous or absent."""
+        enabled = [
+            name for name, cfg in (
+                ("confluence", self.confluence),
+                ("confluence_server", self.confluence_server),
+            )
+            if cfg is not None and cfg.enabled
+        ]
+        if len(enabled) == 0:
+            raise ValueError(
+                "No source enabled. Set `enabled: true` on one of "
+                "`sources.confluence` or `sources.confluence_server` in config.yaml."
+            )
+        if len(enabled) > 1:
+            raise ValueError(
+                f"Multiple sources enabled: {enabled}. Exactly one must be enabled."
+            )
+        return enabled[0]
 
     @classmethod
     def load(cls, path: Path) -> "Config":
@@ -71,6 +103,18 @@ class Config:
         resolved = _substitute_env(raw)
 
         wiki_raw = resolved["wiki"]
+        sources_raw = resolved.get("sources", {})
+
+        confluence_cfg = None
+        if "confluence" in sources_raw:
+            confluence_cfg = ConfluenceConfig(**sources_raw["confluence"])
+
+        server_cfg = None
+        if "confluence_server" in sources_raw:
+            server_cfg = ConfluenceServerConfig(
+                **_normalise_server_block(sources_raw["confluence_server"])
+            )
+
         return cls(
             wiki=WikiConfig(
                 output_dir=Path(wiki_raw["output_dir"]),
@@ -79,5 +123,24 @@ class Config:
             ),
             llm=LLMConfig(**resolved["llm"]),
             pipeline=PipelineConfig(**resolved["pipeline"]),
-            confluence=ConfluenceConfig(**resolved["sources"]["confluence"]),
+            confluence=confluence_cfg,
+            confluence_server=server_cfg,
         )
+
+
+def _normalise_server_block(block: dict) -> dict:
+    """Coerce ssl_verify from 'true'/'false'/<path> into bool or str."""
+    normalised = dict(block)
+    raw = normalised.get("ssl_verify", True)
+    if isinstance(raw, bool):
+        normalised["ssl_verify"] = raw
+    elif isinstance(raw, str):
+        lowered = raw.strip().lower()
+        if lowered == "true":
+            normalised["ssl_verify"] = True
+        elif lowered == "false":
+            normalised["ssl_verify"] = False
+        else:
+            # Treat any other string as a path to a CA bundle.
+            normalised["ssl_verify"] = raw.strip()
+    return normalised

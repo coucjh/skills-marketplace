@@ -14,10 +14,25 @@ pipeline:
   skip_labels: [draft, template, archived]
   conflict_strategy: keep_both
 
+# Exactly one of the blocks below should have `enabled: true`.
+# The pipeline (router → extractor → wiki cards) is identical for either;
+# only the data-fetch layer changes.
 sources:
-  confluence:
+  confluence:                           # Atlassian Confluence Cloud (SaaS)
+    enabled: true
     url: ${CONFLUENCE_URL}
     email: ${CONFLUENCE_EMAIL}
     api_token: ${CONFLUENCE_API_TOKEN}
     spaces:
       - HB
+
+  confluence_server:                    # Confluence Server / Data Center (on-prem, e.g. bank internal)
+    enabled: false
+    url: ${CONFLUENCE_SERVER_URL}
+    bearer_token: ${CONFLUENCE_SERVER_BEARER_TOKEN}
+    # ssl_verify: "true" | "false" | "/path/to/ca-bundle.pem"
+    ssl_verify: ${CONFLUENCE_SSL_VERIFY}
+    # Tree walk starts from each root; all descendants are discovered.
+    root_page_ids:
+      - "57740252"
+    # max_depth: null          # omit or null for unlimited

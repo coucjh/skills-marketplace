@@ -8,11 +8,22 @@ See `../confluence-wiki-plan.md` for the full design.
 
 ```bash
 cp .env.example .env
-# Fill in CONFLUENCE_URL, CONFLUENCE_EMAIL, CONFLUENCE_API_TOKEN, ANTHROPIC_API_KEY
+# Fill in the vars for whichever source you use (see below), plus ANTHROPIC_API_KEY
 make install
 ```
 
-Set the Confluence spaces you want to compile in `config.yaml` under `sources.confluence.spaces`.
+### Pick a source
+
+Two sources ship. Exactly one should have `enabled: true` in `config.yaml`:
+
+| Source block | When to use | Auth | Discovery |
+|---|---|---|---|
+| `sources.confluence` | Atlassian Confluence Cloud (SaaS) | Email + API token (HTTP Basic) | CQL by space key |
+| `sources.confluence_server` | Confluence Server / Data Center (on-prem, internal) | Personal Access Token (Bearer) | Tree walk from `root_page_ids` |
+
+The pipeline below (router → extractor → wiki cards → skills) is identical for either. Only the data-fetch layer differs.
+
+**For Server / DC:** the adapter reuses a sync `requests`-based client (bundled in `wiki_compiler/sources/_server_client.py`, adapted from an internal integration) behind an `asyncio.to_thread` wrapper. Supports SSL with a corporate CA bundle via `CONFLUENCE_SSL_VERIFY=/path/to/ca.pem`.
 
 ## Commands
 

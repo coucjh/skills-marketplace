@@ -21,7 +21,7 @@ from .models import (
 )
 from .pipeline.extractor import extract as extract_entity
 from .pipeline.router import DEFAULT_ROUTER_MODEL, route as route_page
-from .sources.confluence import ConfluenceSource
+from .sources import Source, make_source
 from .wiki import (
     CompileState,
     append_log_entry,
@@ -117,67 +117,134 @@ def ingest_page(
         asyncio.run(_run_ingest_page(cfg, page_id, output_path, include_metadata=not no_metadata))
 
 
+def _default_spaces(cfg: Config) -> list[str]:
+    """For Cloud, returns configured space keys. For Server, returns the root
+    page IDs (used as display labels only — the Server adapter ignores the arg).
+    """
+    active = cfg.active_source()
+    if active == "confluence":
+        return list(cfg.confluence.spaces)
+    return list(cfg.confluence_server.root_page_ids)
+
+
+async def _list_pages_for_source(
+    source: Source,
+    cfg: Config,
+    *,
+    max_pages: int | None = None,
+    on_progress=None,
+):
+    """Discovery is source-shape-dependent: Cloud uses spaces, Server walks a tree."""
+    active = cfg.active_source()
+    if active == "confluence":
+        summaries: list = []
+        for space in cfg.confluence.spaces:
+            summaries.extend(
+                await source.list_pages(
+                    [space], max_pages=max_pages, on_progress=on_progress
+                )
+            )
+            if max_pages is not None and len(summaries) >= max_pages:
+                return summaries[:max_pages]
+        return summaries
+    # confluence_server — spaces arg is ignored by that adapter
+    return await source.list_pages(max_pages=max_pages, on_progress=on_progress)
+
+
 async def _run_ping(cfg: Config) -> None:
     import httpx
 
-    async with ConfluenceSource(
-        url=cfg.confluence.url,
-        email=cfg.confluence.email,
-        api_token=cfg.confluence.api_token,
-    ) as source:
-        space = cfg.confluence.spaces[0] if cfg.confluence.spaces else None
-        if space is None:
-            console.print("[yellow]No spaces configured; pinging without a space filter.[/yellow]")
-            cql = "type = page"
-        else:
-            cql = f'space = "{space}" AND type = page'
-        try:
-            response = await source._client.get(  # noqa: SLF001 — quick diagnostic
-                "/wiki/rest/api/content/search",
-                params={"cql": cql, "limit": 1},
-            )
-        except httpx.HTTPError as exc:
-            console.print(f"[red]Network error:[/red] {exc}")
-            raise SystemExit(1)
-        if response.status_code != 200:
+    active = cfg.active_source()
+
+    async with make_source(cfg) as source:
+        if active == "confluence":
+            # Cloud: one CQL search against the first configured space
+            space = cfg.confluence.spaces[0] if cfg.confluence.spaces else None
+            if space is None:
+                console.print("[yellow]No spaces configured; pinging without a space filter.[/yellow]")
+                cql = "type = page"
+            else:
+                cql = f'space = "{space}" AND type = page'
+            try:
+                response = await source._client.get(  # noqa: SLF001 — quick diagnostic
+                    "/wiki/rest/api/content/search",
+                    params={"cql": cql, "limit": 1},
+                )
+            except httpx.HTTPError as exc:
+                console.print(f"[red]Network error:[/red] {exc}")
+                raise SystemExit(1)
+            if response.status_code != 200:
+                console.print(
+                    f"[red]HTTP {response.status_code}[/red] on {response.request.url}\n"
+                    f"{response.text[:300]}"
+                )
+                raise SystemExit(1)
+            payload = response.json()
+            total = payload.get("totalSize") or payload.get("size") or "?"
+            console.print(f"[green]OK[/green] — {response.request.url}")
+            console.print(f"Space [cyan]{space}[/cyan]: at least [bold]{total}[/bold] page(s) reachable.")
+
+        else:  # confluence_server
+            root_ids = cfg.confluence_server.root_page_ids
+            if not root_ids:
+                console.print("[red]No root_page_ids configured for confluence_server.[/red]")
+                raise SystemExit(1)
+            root_id = root_ids[0]
+            try:
+                page = await source.get_page(root_id)
+            except Exception as exc:
+                console.print(f"[red]Error fetching root page {root_id}:[/red] {exc}")
+                raise SystemExit(1)
+            console.print(f"[green]OK[/green] — {source._base_url}/rest/api/content/{root_id}")  # noqa: SLF001
             console.print(
-                f"[red]HTTP {response.status_code}[/red] on {response.request.url}\n"
-                f"{response.text[:300]}"
+                f"Root page [cyan]{root_id}[/cyan]: [bold]{page.title}[/bold] "
+                f"(space: {page.space}, version: {page.version})"
             )
-            raise SystemExit(1)
-        payload = response.json()
-        total = payload.get("totalSize") or payload.get("size") or "?"
-        console.print(f"[green]OK[/green] — {response.request.url}")
-        console.print(f"Space [cyan]{space}[/cyan]: at least [bold]{total}[/bold] page(s) reachable.")
 
 
 async def _run_stats(cfg: Config, *, max_pages: int | None) -> None:
-    results: list[tuple[str, int | str, bool]] = []  # (space, count, hit_cap)
+    results: list[tuple[str, int | str, bool]] = []  # (label, count, hit_cap)
+    active = cfg.active_source()
 
-    async with ConfluenceSource(
-        url=cfg.confluence.url,
-        email=cfg.confluence.email,
-        api_token=cfg.confluence.api_token,
-    ) as source:
-        for space in cfg.confluence.spaces:
-            with console.status(f"[cyan]Listing {space}[/cyan] — 0 pages", spinner="dots") as status:
-                def report(count: int, space=space, status=status) -> None:
-                    status.update(f"[cyan]Listing {space}[/cyan] — {count} pages")
+    async with make_source(cfg) as source:
+        if active == "confluence":
+            iter_labels = list(cfg.confluence.spaces)
+            label_kind = "Space"
+            for space in iter_labels:
+                with console.status(f"[cyan]Listing {space}[/cyan] — 0 pages", spinner="dots") as status:
+                    def report(count: int, space=space, status=status) -> None:
+                        status.update(f"[cyan]Listing {space}[/cyan] — {count} pages")
+                    try:
+                        summaries = await source.list_pages(
+                            [space],
+                            max_pages=max_pages,
+                            on_progress=report,
+                        )
+                    except Exception as exc:
+                        results.append((space, f"[red]error: {exc}[/red]", False))
+                        continue
+                hit_cap = max_pages is not None and len(summaries) >= max_pages
+                results.append((space, len(summaries), hit_cap))
+        else:  # confluence_server
+            label_kind = "Root"
+            roots_label = ", ".join(cfg.confluence_server.root_page_ids)
+            with console.status(f"[cyan]Walking tree[/cyan] from {roots_label} — 0 pages", spinner="dots") as status:
+                def report(count: int, status=status) -> None:
+                    status.update(f"[cyan]Walking tree[/cyan] — {count} pages")
                 try:
                     summaries = await source.list_pages(
-                        [space],
-                        max_pages=max_pages,
-                        on_progress=report,
+                        max_pages=max_pages, on_progress=report
                     )
                 except Exception as exc:
-                    results.append((space, f"[red]error: {exc}[/red]", False))
-                    continue
-            hit_cap = max_pages is not None and len(summaries) >= max_pages
-            results.append((space, len(summaries), hit_cap))
+                    results.append((roots_label, f"[red]error: {exc}[/red]", False))
+                    summaries = []
+                else:
+                    hit_cap = max_pages is not None and len(summaries) >= max_pages
+                    results.append((roots_label, len(summaries), hit_cap))
 
     cap_note = f" (cap: {max_pages:,})" if max_pages is not None else ""
     table = Table(title=f"Confluence coverage{cap_note}")
-    table.add_column("Space", style="cyan")
+    table.add_column(label_kind, style="cyan")
     table.add_column("Pages", justify="right")
     total = 0
     any_capped = False
@@ -205,11 +272,7 @@ async def _run_ingest_page(
     *,
     include_metadata: bool,
 ) -> None:
-    async with ConfluenceSource(
-        url=cfg.confluence.url,
-        email=cfg.confluence.email,
-        api_token=cfg.confluence.api_token,
-    ) as source:
+    async with make_source(cfg) as source:
         page = await source.get_page(page_id)
 
     parts: list[str] = []
@@ -281,7 +344,7 @@ def estimate(
 ) -> None:
     """Estimate LLM token + cost for a (full or incremental) compile."""
     cfg = _load_config(ctx)
-    selected = [s.strip() for s in spaces.split(",")] if spaces else cfg.confluence.spaces
+    selected = [s.strip() for s in spaces.split(",")] if spaces else _default_spaces(cfg)
     asyncio.run(
         _run_estimate(
             cfg,
@@ -307,7 +370,7 @@ def compile(
 ) -> None:
     """End-to-end compile: list pages → route → extract → write wiki cards."""
     cfg = _load_config(ctx)
-    selected_spaces = [s.strip() for s in spaces.split(",")] if spaces else cfg.confluence.spaces
+    selected_spaces = [s.strip() for s in spaces.split(",")] if spaces else _default_spaces(cfg)
     asyncio.run(
         _run_compile(
             cfg,
@@ -348,11 +411,7 @@ async def _run_compile(
     updated: set[str] = set()
     created: set[str] = set()
 
-    async with ConfluenceSource(
-        url=cfg.confluence.url,
-        email=cfg.confluence.email,
-        api_token=cfg.confluence.api_token,
-    ) as source:
+    async with make_source(cfg) as source:
         if explicit_page_ids:
             # Skip CQL listing; fetch summaries directly from each ID.
             summaries = []
@@ -376,9 +435,7 @@ async def _run_compile(
                 )
         else:
             with console.status("[cyan]Listing pages…[/cyan]"):
-                summaries = []
-                for space in spaces:
-                    summaries.extend(await source.list_pages([space], max_pages=limit))
+                summaries = await _list_pages_for_source(source, cfg, max_pages=limit)
             if limit is not None:
                 summaries = summaries[:limit]
 
@@ -520,11 +577,7 @@ async def _run_dry_run(cfg: Config, page_id: str) -> None:
         console.print("[red]ANTHROPIC_API_KEY not set in the environment.[/red]")
         raise SystemExit(1)
 
-    async with ConfluenceSource(
-        url=cfg.confluence.url,
-        email=cfg.confluence.email,
-        api_token=cfg.confluence.api_token,
-    ) as source:
+    async with make_source(cfg) as source:
         with console.status("[cyan]Fetching page from Confluence…[/cyan]"):
             page = await source.get_page(page_id)
 
@@ -717,18 +770,23 @@ async def _run_estimate(
     state_path = output_dir / "compile_state.json"
     state = CompileState.load(state_path) if state_path.exists() else CompileState()
 
-    async with ConfluenceSource(
-        url=cfg.confluence.url,
-        email=cfg.confluence.email,
-        api_token=cfg.confluence.api_token,
-    ) as source:
+    active = cfg.active_source()
+    async with make_source(cfg) as source:
         summaries = []
-        for space in spaces:
-            with console.status(f"[cyan]Listing {space}[/cyan] — 0 pages", spinner="dots") as status:
-                def report(count: int, space=space, status=status) -> None:
-                    status.update(f"[cyan]Listing {space}[/cyan] — {count} pages")
+        if active == "confluence":
+            for space in spaces:
+                with console.status(f"[cyan]Listing {space}[/cyan] — 0 pages", spinner="dots") as status:
+                    def report(count: int, space=space, status=status) -> None:
+                        status.update(f"[cyan]Listing {space}[/cyan] — {count} pages")
+                    summaries.extend(
+                        await source.list_pages([space], max_pages=max_pages, on_progress=report)
+                    )
+        else:  # confluence_server
+            with console.status("[cyan]Walking page tree[/cyan] — 0 pages", spinner="dots") as status:
+                def report(count: int, status=status) -> None:
+                    status.update(f"[cyan]Walking page tree[/cyan] — {count} pages")
                 summaries.extend(
-                    await source.list_pages([space], max_pages=max_pages, on_progress=report)
+                    await source.list_pages(max_pages=max_pages, on_progress=report)
                 )
 
     total_pages = len(summaries)
